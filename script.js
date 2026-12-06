@@ -4,61 +4,78 @@
  */
 
 class Engine {
-    /** Sanitize and transform a human-typed expression into evaluable JS */
-    static prepare(input) {
-        let s = input
-            .replace(/×/g, '*')
-            .replace(/÷/g, '/')
-            .replace(/−/g, '-')
-            .replace(/π/g, 'Math.PI')
-            .replace(/\be\b/g, 'Math.E')
-            .replace(/%/g, '/100');
-
-        // Implicit multiplication: 2( → 2*(
-        s = s.replace(/(\d)([a-zA-Z(])/g, '$1*$2');
-        s = s.replace(/([a-zA-Z)])(\d)/g, '$1*$2');
-
-        const fnMap = {
-            sin: 'Math.sin', cos: 'Math.cos', tan: 'Math.tan',
-            sqrt: 'Math.sqrt', log: 'Math.log10', ln: 'Math.log',
-            abs: 'Math.abs'
-        };
-        for (const [k, v] of Object.entries(fnMap)) {
-            s = s.replace(new RegExp(`\\b${k}\\b(?=\\()`, 'g'), v);
-        }
-
-        // Factorial: 5! → Engine.fact(5)
-        s = s.replace(/(\d+)!/g, 'Engine.fact($1)');
-
-        // Power: ^ → **
-        s = s.replace(/\^/g, '**');
-
-        return s;
-    }
-
-    static fact(n) {
-        if (n < 0 || !Number.isInteger(n)) return NaN;
-        if (n <= 1) return 1;
-        let r = 1;
-        for (let i = 2; i <= n; i++) r *= i;
-        return r;
+    static fact(value) {
+        if (!Number.isInteger(value) || value < 0 || value > 170) return NaN;
+        let result = 1;
+        for (let n = 2; n <= value; n++) result *= n;
+        return result;
     }
 
     static compute(raw) {
+        if (typeof raw !== 'string' || raw.length > 500) return null;
+        const expression = raw.replace(/\s+/g, '').replace(/×/g, '*').replace(/÷/g, '/').replace(/−/g, '-');
+        const tokens = expression.match(/(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|sin|cos|tan|sqrt|log|ln|abs|[πe+*/^%()!\-]/gi) || [];
+        if (tokens.join('') !== expression) return null;
+        const functions = new Map(Object.entries({
+            sin: Math.sin, cos: Math.cos, tan: Math.tan,
+            sqrt: Math.sqrt, log: Math.log10, ln: Math.log, abs: Math.abs,
+        }));
+        let cursor = 0;
+        const peek = () => tokens[cursor];
+        const take = (token) => peek() === token && Boolean(tokens[cursor++]);
+        const close = () => {
+            // Preserve the UI's automatic closing for unfinished parentheses.
+            if (!take(')') && cursor < tokens.length) throw new Error('Expected a closing parenthesis');
+        };
+
+        function primary() {
+            if (take('(')) {
+                const result = sum();
+                close();
+                return result;
+            }
+            const token = tokens[cursor++];
+            if (token === 'π') return Math.PI;
+            if (token === 'e') return Math.E;
+            if (functions.has(token)) {
+                if (!take('(')) throw new Error('Expected function parentheses');
+                const result = functions.get(token)(sum());
+                close();
+                return result;
+            }
+            if (token && /^[.\d]/.test(token)) return Number(token);
+            throw new Error('Expected a number');
+        }
+        function power() {
+            let value = primary();
+            while (peek() === '!' || peek() === '%') value = take('!') ? Engine.fact(value) : (cursor++, value / 100);
+            return take('^') ? value ** unary() : value;
+        }
+        function unary() {
+            if (take('-')) return -unary();
+            if (take('+')) return unary();
+            return power();
+        }
+        function product() {
+            let value = unary();
+            for (;;) {
+                if (take('*')) value *= unary();
+                else if (take('/')) value /= unary();
+                else if (peek() && (/^[\d.(πe]/.test(peek()) || functions.has(peek()))) value *= unary();
+                else return value;
+            }
+        }
+        function sum() {
+            let value = product();
+            for (;;) {
+                if (take('+')) value += product();
+                else if (take('-')) value -= product();
+                else return value;
+            }
+        }
         try {
-            let s = this.prepare(raw);
-
-            // Auto-close unmatched parentheses
-            const open = (s.match(/\(/g) || []).length;
-            const close = (s.match(/\)/g) || []).length;
-            s += ')'.repeat(Math.max(0, open - close));
-
-            /* eslint-disable-next-line no-new-func */
-            const val = new Function(`return (${s})`)();
-            if (typeof val !== 'number' || isNaN(val) || !isFinite(val)) return null;
-
-            // Return clean number
-            return parseFloat(parseFloat(val.toPrecision(12)).toString());
+            const value = sum();
+            return cursor === tokens.length && Number.isFinite(value) ? Number(value.toPrecision(12)) : null;
         } catch {
             return null;
         }
@@ -92,7 +109,8 @@ class Calc {
 
     _loadHistory() {
         try {
-            return JSON.parse(localStorage.getItem('calc_hist')) || [];
+            const saved = JSON.parse(localStorage.getItem('calc_hist'));
+            return Array.isArray(saved) ? saved.filter(item => typeof item?.expr === 'string' && Number.isFinite(item.result)) : [];
         } catch {
             return [];
         }
@@ -175,7 +193,7 @@ class Calc {
         const map = {
             '0':'0','1':'1','2':'2','3':'3','4':'4',
             '5':'5','6':'6','7':'7','8':'8','9':'9',
-            '+':'+','-':'-','*':'*','/':'/','(':  '(', ')':')','.':'.','%':'%'
+            '+':'+','-':'-','*':'*','/':'/','(':  '(', ')':')','.':'.','%':'%', '^':'^', '!':'!'
         };
         if (map[e.key]) { this._handleKey(map[e.key]); return; }
         if (e.key === 'Enter') this._handleKey(null, 'calc');
@@ -272,23 +290,29 @@ class Calc {
     }
 
     _renderHistory() {
+        const list = this._dom.histList;
+        list.replaceChildren();
         if (this.history.length === 0) {
-            this._dom.histList.innerHTML = '<div class="empty-state">No calculations yet.</div>';
+            const empty = document.createElement('div');
+            empty.className = 'empty-state';
+            empty.textContent = 'No calculations yet.';
+            list.append(empty);
             return;
         }
-        this._dom.histList.innerHTML = this.history.map((item, i) => `
-            <button class="history-item" onclick="window.calc._useHistory(${i})" aria-label="Reuse: ${item.expr} = ${item.result}">
-                <div class="hist-expr">${this._escapeHTML(item.expr)}</div>
-                <div class="hist-result">= ${item.result}</div>
-            </button>
-        `).join('');
-    }
-
-    _escapeHTML(str) {
-        return str
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;');
+        this.history.forEach((item, i) => {
+            const button = document.createElement('button');
+            button.className = 'history-item';
+            button.setAttribute('aria-label', `Reuse: ${item.expr} = ${item.result}`);
+            button.addEventListener('click', () => this._useHistory(i));
+            const expression = document.createElement('div');
+            expression.className = 'hist-expr';
+            expression.textContent = item.expr;
+            const result = document.createElement('div');
+            result.className = 'hist-result';
+            result.textContent = `= ${item.result}`;
+            button.append(expression, result);
+            list.append(button);
+        });
     }
 
     _useHistory(index) {
